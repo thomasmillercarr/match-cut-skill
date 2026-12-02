@@ -1,6 +1,8 @@
-"""Match-cut builder: public-domain image search -> shape/object detection -> alignment -> video.
+"""Match-cut builder: images -> shape/object detection -> alignment -> video.
 
-  python matchcut.py search "wheel" "clock face" --shape circle --out DIR   (or --shape object for any subject)
+  python matchcut.py search "wheel" "clock face" --shape circle --out DIR   (public-domain archives)
+  python matchcut.py local ./photos more.jpg --shape object --out DIR       (your own images)
+  python matchcut.py capture "https://site/page | .card" --max 3 --out DIR  (screenshots; needs playwright)
   python matchcut.py render DIR --seconds 5 [--order hue] [--drop 3,7] [--pick 1,4,9]
   python matchcut.py selftest
 """
@@ -258,6 +260,92 @@ def cmd_search(a):
     print("contact sheet:", os.path.join(a.out, "contact.jpg"))
 
 
+def tight_box(img):
+    """Fallback lock for screenshots/UI: box around pixels that differ from the image's own edge colour.
+    Unlike object_box it accepts small subjects and busy edges, so use it only for your own images."""
+    edge = np.concatenate([img[:4].reshape(-1, 3), img[-4:].reshape(-1, 3), img[:, :4].reshape(-1, 3), img[:, -4:].reshape(-1, 3)])
+    fg = (np.abs(img.astype(int) - np.median(edge, 0)).max(2) > 28).astype(np.uint8)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    ys, xs = np.nonzero(fg)
+    if len(xs) < 50:
+        return None
+    x0, x1, y0, y1 = np.percentile(xs, .5), np.percentile(xs, 99.5), np.percentile(ys, .5), np.percentile(ys, 99.5)
+    return (x0 + x1) / 2, (y0 + y1) / 2, max(x1 - x0, y1 - y0) / 2 * 1.08
+
+
+def ingest(entries, shape, out):
+    """entries: dicts with file (local path), title, source, license, page. Detect, copy, write manifest + sheet."""
+    raw = os.path.join(out, "raw")
+    os.makedirs(raw, exist_ok=True)
+    items = []
+    for e in entries:
+        img = cv2.imread(e["file"])
+        if img is None:
+            print("  unreadable:", e["file"], file=sys.stderr); continue
+        det = detect(img, shape)
+        if det is None and shape == "object":
+            det = tight_box(img)
+        if det is None:
+            print(f"  no {shape} found:", e["file"], file=sys.stderr); continue
+        f = os.path.join(raw, f"{len(items):04d}.png")
+        cv2.imwrite(f, img)
+        items.append(dict(e, id=len(items), file=f, det=[float(v) for v in det], hsv=mean_hue(img, det)))
+    json.dump(dict(shape=shape, queries=[], items=items), open(os.path.join(out, "manifest.json"), "w"), indent=1)
+    contact_sheet(items, os.path.join(out, "contact.jpg"))
+    print(f"{len(items)} with a {shape}; contact sheet:", os.path.join(out, "contact.jpg"))
+
+
+def cmd_local(a):
+    exts = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+    files = []
+    for p in a.paths:
+        files += sorted(os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith(exts)) if os.path.isdir(p) else [p]
+    ingest([dict(file=f, title=os.path.basename(f), source="local", license=a.license, page=f) for f in files], a.shape, a.out)
+
+
+def cmd_capture(a):
+    """Screenshot pages or elements. Spec: URL, or 'URL | css selector' (each match, up to --max)."""
+    from playwright.sync_api import sync_playwright  # ponytail: optional dep, only this command needs it
+    shots = os.path.join(a.out, "shots")
+    os.makedirs(shots, exist_ok=True)
+    entries = []
+    with sync_playwright() as p:
+        b = p.chromium.launch(channel=a.browser or None)
+        pg = b.new_page(viewport={"width": 1440, "height": 1000}, device_scale_factor=2,
+                        color_scheme="dark" if a.dark else "light")
+        for spec in a.specs:
+            url, _, sel = (s.strip() for s in spec.partition("|"))
+            try:
+                pg.goto(url, wait_until="domcontentloaded", timeout=45000)
+                pg.wait_for_timeout(a.wait)
+                for y in range(0, 6000, 800):  # trigger lazy-loaded content
+                    pg.evaluate(f"window.scrollTo(0,{y})"); pg.wait_for_timeout(150)
+                pg.evaluate("window.scrollTo(0,0)")
+                if sel:  # skip hidden matches and icon-sized ones (a bare `svg` selector hits icons first)
+                    big = lambda bb: bb and bb["width"] >= 120 and bb["height"] >= 80
+                    targets = [t for t in pg.locator(sel).all() if t.is_visible() and big(t.bounding_box())][:a.max]
+                else:
+                    targets = [None]
+                if not targets:
+                    print("  no visible match:", spec, file=sys.stderr)
+                for t in targets:
+                    f = os.path.join(shots, f"{len(entries):04d}.png")
+                    try:
+                        if t is None:
+                            pg.wait_for_timeout(1000); pg.screenshot(path=f)
+                        else:
+                            t.scroll_into_view_if_needed(timeout=8000); pg.wait_for_timeout(a.wait)  # let animations finish
+                            t.screenshot(path=f, timeout=15000)
+                    except Exception as e:
+                        print(f"  skipped one match on {url}: {str(e)[:80]}", file=sys.stderr); continue
+                    entries.append(dict(file=f, title=pg.title()[:80], source="screenshot", license=a.license, page=url))
+                    print(f"  {len(entries) - 1:3d} {url} {sel}")
+            except Exception as e:
+                print(f"  failed {spec}: {str(e)[:120]}", file=sys.stderr)
+        b.close()
+    ingest(entries, a.shape, a.out)
+
+
 def contact_sheet(items, path, T=220, cols=8):
     if not items:
         return
@@ -329,18 +417,38 @@ def cmd_selftest(_):
     assert abs(x - 450) < 10 and abs(y - 300) < 10 and abs(r - 150) < 12, (x, y, r)
     noisy = np.random.default_rng(0).integers(0, 255, (S, S, 3), dtype=np.uint8)
     assert detect(noisy, "object") is None
+    ui = np.full((S, S + 300, 3), 18, np.uint8)  # small UI control on a dark page -> tight_box fallback
+    cv2.rectangle(ui, (400, 280), (520, 320), (230, 230, 230), -1)
+    assert detect(ui, "object") is None
+    x, y, r = tight_box(ui)
+    assert abs(x - 460) < 4 and abs(y - 300) < 4 and abs(r - 60 * 1.08) < 5, (x, y, r)
     print("selftest ok")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
+    shapes = ["circle", "triangle", "square", "pentagon", "hexagon", "object"]
     s = sp.add_parser("search")
     s.add_argument("queries", nargs="+")
-    s.add_argument("--shape", default="circle", choices=["circle", "triangle", "square", "pentagon", "hexagon", "object"])
+    s.add_argument("--shape", required=True, choices=shapes)  # ponytail: no default; pick from the user's ask
     s.add_argument("--out", required=True)
     s.add_argument("--per-source", type=int, default=12)
     s.add_argument("--sources", help="comma list, default all: " + ",".join(SOURCES))
+    lo = sp.add_parser("local", help="use your own image files / folders")
+    lo.add_argument("paths", nargs="+")
+    lo.add_argument("--shape", default="object", choices=shapes)
+    lo.add_argument("--out", required=True)
+    lo.add_argument("--license", default="user-supplied (check rights)")
+    ca = sp.add_parser("capture", help="screenshot web pages or elements: 'URL' or 'URL | css selector'")
+    ca.add_argument("specs", nargs="+")
+    ca.add_argument("--shape", default="object", choices=shapes)
+    ca.add_argument("--out", required=True)
+    ca.add_argument("--max", type=int, default=1, help="elements per selector")
+    ca.add_argument("--wait", type=int, default=2500, help="ms to wait for content/animations")
+    ca.add_argument("--dark", action="store_true", help="prefer dark colour scheme")
+    ca.add_argument("--browser", default="chrome", help="installed channel (chrome/msedge); '' for Playwright's own")
+    ca.add_argument("--license", default="screenshot (check rights)")
     r = sp.add_parser("render")
     r.add_argument("dir")
     r.add_argument("--seconds", type=float, default=5)
@@ -354,4 +462,4 @@ if __name__ == "__main__":
     r.add_argument("--output")
     sp.add_parser("selftest")
     a = ap.parse_args()
-    {"search": cmd_search, "render": cmd_render, "selftest": cmd_selftest}[a.cmd](a)
+    {"search": cmd_search, "local": cmd_local, "capture": cmd_capture, "render": cmd_render, "selftest": cmd_selftest}[a.cmd](a)
